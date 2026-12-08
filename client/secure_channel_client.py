@@ -1,11 +1,25 @@
 import json
 import uuid
+from dataclasses import dataclass
 
 import httpx
 
 from crypto_common.aes_service import AesService
+from crypto_common.hash_service import HashService
 from crypto_common.models import AesKey
 from crypto_common.rsa_service import RsaService
+
+SESSION_EXPIRED_STATUS = 440
+
+
+class SessionExpiredError(Exception):
+    pass
+
+
+@dataclass
+class ClientSession:
+    session_id: str
+    aes_key: AesKey
 
 
 class SecureChannelClient:
@@ -13,14 +27,25 @@ class SecureChannelClient:
         self._http = httpx.Client(base_url=base_url)
         self._rsa = RsaService()
         self._aes = AesService()
+        self._hash_service = HashService()
+        self._session: ClientSession | None = None
 
     def send_message(self, text: str) -> tuple[str, str]:
+        if self._session is None:
+            self._session = self._open_session()
+        try:
+            reply = self._send_encrypted_message(self._session, text)
+        except SessionExpiredError:
+            self._session = self._open_session()
+            reply = self._send_encrypted_message(self._session, text)
+        return reply, self._session.session_id
+
+    def _open_session(self) -> ClientSession:
         rsa_id, public_key = self._get_public_key()
         aes_key = self._aes.generate_secret_key()
         session_id = str(uuid.uuid4())
         self._create_session(rsa_id, public_key, session_id, aes_key)
-        reply = self._send_encrypted_message(session_id, aes_key, text)
-        return reply, session_id
+        return ClientSession(session_id, aes_key)
 
     def _get_public_key(self) -> tuple[int, str]:
         response = self._http.get("/api/secure-channel/public-key")
@@ -41,14 +66,17 @@ class SecureChannelClient:
         )
         response.raise_for_status()
 
-    def _send_encrypted_message(
-        self, session_id: str, aes_key: AesKey, text: str
-    ) -> str:
-        encrypted = self._aes.encrypt(aes_key, text)
+    def _send_encrypted_message(self, session: ClientSession, text: str) -> str:
+        encrypted = self._aes.encrypt(session.aes_key, text)
         response = self._http.post(
             "/api/secure-channel/message",
-            headers={"x-session-id": session_id},
+            headers={
+                "x-session-id": session.session_id,
+                "x-hash": self._hash_service.compute_hash(text),
+            },
             json={"data": encrypted},
         )
+        if response.status_code == SESSION_EXPIRED_STATUS:
+            raise SessionExpiredError()
         response.raise_for_status()
-        return self._aes.decrypt(aes_key, response.json()["data"])
+        return self._aes.decrypt(session.aes_key, response.json()["data"])

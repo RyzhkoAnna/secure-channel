@@ -1,26 +1,31 @@
 import json
-from datetime import datetime, timezone
+import os
+from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, FastAPI, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel
 
 from app.key_store import KeyStore
-from app.session_store import SessionStore
+from app.session_store import Session, SessionStore
 from crypto_common.aes_service import AesService
+from crypto_common.hash_service import HashService
 from crypto_common.models import AesKey
 from crypto_common.rsa_service import RsaService
 
 INITIAL_KEY_PAIRS = 10
+SESSION_LIFETIME_MINUTES = float(os.getenv("SESSION_LIFETIME_MINUTES", "1"))
 
 app = FastAPI(title="Secure channel server")
 keys_router = APIRouter(prefix="/api/crypto-keys", tags=["crypto-keys"])
 channel_router = APIRouter(prefix="/api/secure-channel", tags=["secure-channel"])
+sessions_router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
 rsa_service = RsaService()
 aes_service = AesService()
+hash_service = HashService()
 key_store = KeyStore()
-session_store = SessionStore()
+session_store = SessionStore(timedelta(minutes=SESSION_LIFETIME_MINUTES))
 
 for _ in range(INITIAL_KEY_PAIRS):
     key_store.add(rsa_service.generate_crypto_keys())
@@ -40,6 +45,24 @@ class EncryptedData(BaseModel):
 
 class StatusResponse(BaseModel):
     status: str
+
+
+class SessionInfo(BaseModel):
+    session_id: str
+    status: str
+    expired_at: datetime
+
+def get_valid_session(x_session_id: Annotated[str, Header()]) -> Session:
+    session = session_store.get(x_session_id)
+    if session is None:
+        raise HTTPException(
+            status_code=404, detail=f"Session {x_session_id} not found"
+        )
+    if session.is_expired(datetime.now(timezone.utc)):
+        session_store.invalidate(x_session_id)
+    if not session.is_valid:
+        raise HTTPException(status_code=440, detail="Session expired")
+    return session
 
 
 @keys_router.post("/generate/rsa-keys", response_model=GenerateKeysResponse)
@@ -87,19 +110,40 @@ def create_session(body: EncryptedData, x_rsa_id: Annotated[int, Header()]):
     return StatusResponse(status="session stored")
 
 
-@channel_router.post("/message", response_model=EncryptedData)
-def handle_message(body: EncryptedData, x_session_id: Annotated[str, Header()]):
-    aes_key = session_store.get(x_session_id)
-    if aes_key is None:
-        raise HTTPException(status_code=404, detail=f"Session {x_session_id} not found")
+@channel_router.post(
+    "/message",
+    response_model=EncryptedData,
+    responses={440: {"description": "Session expired"}},
+)
+def handle_message(
+    body: EncryptedData,
+    session: Annotated[Session, Depends(get_valid_session)],
+    x_hash: Annotated[str, Header()],
+):
     try:
-        text = aes_service.decrypt(aes_key, body.data)
+        text = aes_service.decrypt(session.aes_key, body.data)
     except ValueError:
         raise HTTPException(status_code=400, detail="Failed to decrypt message")
+    if not hash_service.verify(text, x_hash):
+        raise HTTPException(status_code=400, detail="Data integrity check failed")
     received_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     reply = f"{text}. Received: {received_at}"
-    return EncryptedData(data=aes_service.encrypt(aes_key, reply))
+    return EncryptedData(data=aes_service.encrypt(session.aes_key, reply))
+
+
+@sessions_router.get("", response_model=list[SessionInfo])
+def get_sessions():
+    now = datetime.now(timezone.utc)
+    return [
+        SessionInfo(
+            session_id=session.session_id,
+            status="valid" if session.is_active(now) else "invalid",
+            expired_at=session.expired_at,
+        )
+        for session in session_store.get_all()
+    ]
 
 
 app.include_router(keys_router)
 app.include_router(channel_router)
+app.include_router(sessions_router)
