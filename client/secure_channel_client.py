@@ -8,6 +8,7 @@ from crypto_common.aes_service import AesService
 from crypto_common.hash_service import HashService
 from crypto_common.models import AesKey
 from crypto_common.rsa_service import RsaService
+from token_auth import BearerAuth, TokenProvider
 
 SESSION_EXPIRED_STATUS = 440
 
@@ -23,8 +24,8 @@ class ClientSession:
 
 
 class SecureChannelClient:
-    def __init__(self, base_url: str) -> None:
-        self._http = httpx.Client(base_url=base_url)
+    def __init__(self, base_url: str, token_provider: TokenProvider) -> None:
+        self._http = httpx.Client(base_url=base_url, auth=BearerAuth(token_provider))
         self._rsa = RsaService()
         self._aes = AesService()
         self._hash_service = HashService()

@@ -4,8 +4,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from app.auth import require_access_token
 from app.key_store import KeyStore
 from app.session_store import Session, SessionStore
 from crypto_common.aes_service import AesService
@@ -15,8 +17,19 @@ from crypto_common.rsa_service import RsaService
 
 INITIAL_KEY_PAIRS = 10
 SESSION_LIFETIME_MINUTES = float(os.getenv("SESSION_LIFETIME_MINUTES", "1"))
+CORS_ORIGIN = os.getenv("CORS_ORIGIN", "http://localhost:5173")
 
-app = FastAPI(title="Secure channel server")
+app = FastAPI(
+    title="Secure channel server",
+    dependencies=[Depends(require_access_token)],
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[CORS_ORIGIN],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type", "x-session-id", "x-rsa-id", "x-hash"],
+    expose_headers=["x-rsa-id"],
+)
 keys_router = APIRouter(prefix="/api/crypto-keys", tags=["crypto-keys"])
 channel_router = APIRouter(prefix="/api/secure-channel", tags=["secure-channel"])
 sessions_router = APIRouter(prefix="/api/sessions", tags=["sessions"])
